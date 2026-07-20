@@ -18,9 +18,24 @@ import (
 const (
 	RegistryRelPath = ".atl/skill-registry.md"
 	CacheRelPath    = ".atl/.skill-registry.cache.json"
+	SourcesRelPath  = ".atl/skill-registry.sources"
 	RegistrySchema  = 4
 	sectionMarker   = "## Skills"
-	atlIgnoreEntry  = ".atl/"
+
+	// atlIgnoreGlob + atlIgnoreSourcesException are the managed .gitignore
+	// pair. A directory-level ".atl/" ignore (the old behavior) makes
+	// SourcesRelPath impossible to re-include: git cannot un-ignore a file
+	// whose parent directory is itself excluded. Ignoring file-by-file via
+	// the glob lets the "!" negation actually work, so the committed sources
+	// file stays trackable while the generated registry/cache stay ignored.
+	atlIgnoreGlob             = ".atl/*"
+	atlIgnoreSourcesException = "!" + SourcesRelPath
+
+	// legacyAtlIgnoreEntry / legacyAtlIgnoreEntryNoSlash are the pre-fix
+	// single-line managed entries. EnsureATLIgnored migrates either of them
+	// in place to the glob+exception pair above.
+	legacyAtlIgnoreEntry        = ".atl/"
+	legacyAtlIgnoreEntryNoSlash = ".atl"
 )
 
 // Excluded skills never appear in the registry. This policy is intentionally
@@ -104,11 +119,72 @@ func ProjectSkillDirs(cwd string) []string {
 	}
 }
 
+// maxSourcesFileSize mirrors filemerge.maxAtomicFileSize (16 MiB). Duplicated
+// locally rather than imported: filemerge's constant is unexported, and
+// pulling in the whole package here just to cap a plain-text config file
+// isn't worth the extra coupling.
+const maxSourcesFileSize = 16 << 20
+
+// ExtraSourceDirs reads project-defined extra skill source directories from
+// SourcesRelPath (".atl/skill-registry.sources"), one path per line. Blank
+// lines and lines starting with "#" are ignored. Relative paths are resolved
+// against cwd; absolute paths are used as-is. A leading UTF-8 BOM (common
+// when the file is created or edited with Notepad on Windows) is stripped
+// before parsing. A missing sources file returns (nil, nil) so projects that
+// never opt in see byte-identical behavior; any other read error (permission
+// denied, oversized file, ...) is propagated rather than swallowed.
+func ExtraSourceDirs(cwd string) ([]string, error) {
+	data, err := os.ReadFile(filepath.Join(cwd, SourcesRelPath))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", SourcesRelPath, err)
+	}
+	if len(data) > maxSourcesFileSize {
+		return nil, fmt.Errorf("%s exceeds max size of %d bytes", SourcesRelPath, maxSourcesFileSize)
+	}
+
+	content := strings.TrimPrefix(string(data), "\ufeff")
+	var dirs []string
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		if filepath.IsAbs(trimmed) {
+			dirs = append(dirs, filepath.Clean(trimmed))
+		} else {
+			dirs = append(dirs, filepath.Join(cwd, trimmed))
+		}
+	}
+	return dirs, nil
+}
+
+// resolveSkillDirs builds the deduplicated, existing source directories
+// shared by Regenerate and List: project dirs first (repo-local intent beats
+// user/global skills), then project-defined extra sources, then user/global
+// dirs last. It stays unexported deliberately: it is glue between the two
+// exported entry points, not a source-root list callers should depend on
+// directly the way they can with ProjectSkillDirs/UserSkillDirs/ExtraSourceDirs.
+func resolveSkillDirs(cwd, home string) ([]string, error) {
+	extra, err := ExtraSourceDirs(cwd)
+	if err != nil {
+		return nil, err
+	}
+	dirs := append(ProjectSkillDirs(cwd), extra...)
+	dirs = append(dirs, UserSkillDirs(home)...)
+	return uniqueExistingDirs(dirs), nil
+}
+
 func Regenerate(cwd, home string, force bool) (Result, error) {
 	cwd = filepath.Clean(cwd)
 	home = filepath.Clean(home)
 
-	existingDirs := uniqueExistingDirs(append(ProjectSkillDirs(cwd), UserSkillDirs(home)...))
+	existingDirs, err := resolveSkillDirs(cwd, home)
+	if err != nil {
+		return Result{}, err
+	}
 	files, err := findAllSkillFiles(existingDirs)
 	if err != nil {
 		return Result{}, err
@@ -116,7 +192,7 @@ func Regenerate(cwd, home string, force bool) (Result, error) {
 
 	registryPath := filepath.Join(cwd, RegistryRelPath)
 	cachePath := filepath.Join(cwd, CacheRelPath)
-	fp := Fingerprint(files)
+	fp := Fingerprint(existingDirs, files)
 	cached := readCachedFingerprint(cachePath)
 	if !force && cached == fp && fileExists(registryPath) {
 		return Result{Regenerated: false, Reason: "cache-hit", Registry: registryPath, Cache: cachePath}, nil
@@ -169,13 +245,16 @@ func Regenerate(cwd, home string, force bool) (Result, error) {
 // List resolves the deduplicated, sorted set of skills that Regenerate would
 // index, without writing the registry, cache, or .gitignore. It is the
 // read-only inspection path behind `gentle-ai skill-registry list`.
-func List(cwd, home string) []SkillEntry {
+func List(cwd, home string) ([]SkillEntry, error) {
 	cwd = filepath.Clean(cwd)
 	home = filepath.Clean(home)
-	existingDirs := uniqueExistingDirs(append(ProjectSkillDirs(cwd), UserSkillDirs(home)...))
+	existingDirs, err := resolveSkillDirs(cwd, home)
+	if err != nil {
+		return nil, err
+	}
 	files, err := findAllSkillFiles(existingDirs)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	entries := make([]SkillEntry, 0, len(files))
 	for _, file := range files {
@@ -183,9 +262,16 @@ func List(cwd, home string) []SkillEntry {
 			entries = append(entries, entry)
 		}
 	}
-	return dedupeBySkillName(entries, cwd)
+	return dedupeBySkillName(entries, cwd), nil
 }
 
+// EnsureATLIgnored writes (or migrates) the managed .gitignore entries for
+// the .atl runtime directory. It ignores the directory's contents file by
+// file via a glob (atlIgnoreGlob) rather than the directory itself, and
+// carves out an exception for SourcesRelPath so that the project-defined
+// extra-sources config — meant to be committed and shared — can actually be
+// tracked. A directory-level ".atl/" ignore would make that impossible: git
+// cannot re-include a path whose parent directory is itself excluded.
 func EnsureATLIgnored(cwd string) error {
 	gitignorePath := filepath.Join(cwd, ".gitignore")
 	existingBytes, err := os.ReadFile(gitignorePath)
@@ -193,31 +279,74 @@ func EnsureATLIgnored(cwd string) error {
 		return fmt.Errorf("read .gitignore: %w", err)
 	}
 	existing := string(existingBytes)
-	for _, line := range strings.Split(existing, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == ".atl" || trimmed == atlIgnoreEntry {
-			return nil
+	lines := strings.Split(existing, "\n")
+
+	hasGlob, hasException := false, false
+	legacyIndex := -1
+	for i, line := range lines {
+		switch strings.TrimSpace(line) {
+		case atlIgnoreGlob:
+			hasGlob = true
+		case atlIgnoreSourcesException:
+			hasException = true
+		case legacyAtlIgnoreEntry, legacyAtlIgnoreEntryNoSlash:
+			legacyIndex = i
 		}
+	}
+	if hasGlob && hasException {
+		return nil
+	}
+
+	// Migrate a pre-existing single-line managed entry (".atl" or ".atl/")
+	// to the glob+exception pair in place, in the same spot in the file.
+	if legacyIndex >= 0 {
+		migrated := make([]string, 0, len(lines)+1)
+		migrated = append(migrated, lines[:legacyIndex]...)
+		migrated = append(migrated, atlIgnoreGlob, atlIgnoreSourcesException)
+		migrated = append(migrated, lines[legacyIndex+1:]...)
+		content := strings.TrimRight(strings.Join(migrated, "\n"), "\n") + "\n"
+		if _, err := filemerge.WriteFileAtomic(gitignorePath, []byte(content), 0o644); err != nil {
+			return fmt.Errorf("write .gitignore: %w", err)
+		}
+		return nil
+	}
+
+	var toAppend []string
+	if !hasGlob {
+		toAppend = append(toAppend, atlIgnoreGlob)
+	}
+	if !hasException {
+		toAppend = append(toAppend, atlIgnoreSourcesException)
 	}
 	prefix := ""
 	if len(existing) > 0 && !strings.HasSuffix(existing, "\n") {
 		prefix = "\n"
 	}
 	header := ""
-	if !strings.Contains(existing, "# Local AI runtime state") && !strings.Contains(existing, "# Local Pi runtime state") {
+	if !hasGlob && !strings.Contains(existing, "# Local AI runtime state") && !strings.Contains(existing, "# Local Pi runtime state") {
 		header = "# Local AI runtime state\n"
 	}
 	// Atomic write guards against concurrent startup hooks (Codex + OpenCode +
 	// Claude) racing on .gitignore, matching how the registry file is written.
-	if _, err := filemerge.WriteFileAtomic(gitignorePath, []byte(existing+prefix+header+atlIgnoreEntry+"\n"), 0o644); err != nil {
+	content := existing + prefix + header + strings.Join(toAppend, "\n") + "\n"
+	if _, err := filemerge.WriteFileAtomic(gitignorePath, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write .gitignore: %w", err)
 	}
 	return nil
 }
 
-func Fingerprint(files []string) string {
-	lines := make([]string, 0, len(files)+1)
+// Fingerprint hashes both the resolved set of scanned directories and the
+// discovered skill files. Dirs matter on their own (not just via the files
+// they contain): editing .atl/skill-registry.sources to add a directory that
+// exists but currently has no SKILL.md in it must still invalidate the
+// cache, so "Sources scanned" in the rendered registry gets refreshed even
+// though findAllSkillFiles contributes zero new files for it.
+func Fingerprint(dirs, files []string) string {
+	lines := make([]string, 0, len(dirs)+len(files)+1)
 	lines = append(lines, fmt.Sprintf("schema:%d", RegistrySchema))
+	for _, dir := range dirs {
+		lines = append(lines, "dir:"+dir)
+	}
 	for _, file := range files {
 		info, err := os.Stat(file)
 		if err != nil {

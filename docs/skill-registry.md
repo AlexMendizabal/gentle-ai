@@ -37,7 +37,10 @@ gentle-ai skill-registry refresh
    ├─ Scan project skill roots first
    │     skills/, .opencode/skills/, .claude/skills/, ...
    │
-   ├─ Scan global agent skill roots second
+   ├─ Scan project-defined extra sources second
+   │     paths listed in .atl/skill-registry.sources
+   │
+   ├─ Scan global agent skill roots third
    │     ~/.config/opencode/skills/, ~/.claude/skills/, ...
    │
    ├─ Deduplicate by skill name
@@ -48,6 +51,49 @@ gentle-ai skill-registry refresh
    │
    └─ Write .atl/skill-registry.md + cache
 ```
+
+## Project-Defined Extra Sources
+
+Some repos keep Agent Skills in a nested directory instead of one of the
+built-in roots — for example a monorepo-style backend at `backend/.agents/skills`.
+`ProjectSkillDirs` only scans hardcoded repo-root paths, so those skills would
+otherwise be dropped on every `refresh`.
+
+Add an optional `.atl/skill-registry.sources` file to list extra directories to
+scan, one path per line:
+
+```text
+# .atl/skill-registry.sources
+backend/.agents/skills
+```
+
+Rules:
+
+- One path per line. Blank lines and lines starting with `#` are ignored.
+- Relative paths are resolved against the current working directory.
+- Absolute paths are used as-is (useful for a skill directory shared outside the repo).
+- Listed paths that don't exist are silently skipped — same as any other skill root.
+- Extra sources are scanned **after** the built-in project roots and **before**
+  global/user roots, so a project copy still wins dedupe over a user copy with
+  the same skill name.
+- A skill found under an extra source that resolves under the project's `cwd`
+  is reported with `project` scope; a skill found via an absolute path outside
+  `cwd` is reported with `user` scope, matching how scope is derived everywhere
+  else in the registry. A relative line that walks out of the project with
+  `../` (e.g. `../shared-skills`) resolves outside `cwd` too, so it also
+  reports as `user` scope even though the line itself was relative.
+- This file is optional. Projects without it see byte-identical behavior to
+  today, and `skill-registry list` reflects the same extra sources as `refresh`.
+- **The sources file is meant to be committed.** Unlike the generated
+  `.atl/skill-registry.md` and its cache, `.atl/skill-registry.sources` is
+  project-authored config that should be shared with the team. `EnsureATLIgnored`
+  therefore ignores the rest of `.atl/` file-by-file (`.atl/*`) and carves out
+  an explicit exception (`!.atl/skill-registry.sources`) instead of ignoring
+  the whole directory — a directory-level `.atl/` ignore would make the
+  sources file impossible to re-include, since git cannot un-ignore a file
+  whose parent directory is itself excluded. Existing repos with the old
+  single-line `.atl/` entry are migrated to the glob+exception pair
+  automatically the next time `refresh` runs.
 
 ## Registry Contract
 

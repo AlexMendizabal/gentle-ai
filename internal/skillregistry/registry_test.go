@@ -2,6 +2,7 @@ package skillregistry
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -485,7 +486,10 @@ func TestListReturnsDedupedEntriesWithoutWriting(t *testing.T) {
 	writeSkill(t, filepath.Join(cwd, "skills", "dup", "SKILL.md"), "---\nname: dup\ndescription: project copy\n---\n")
 	writeSkill(t, filepath.Join(cwd, "skills", "solo", "SKILL.md"), "---\nname: solo\ndescription: solo\n---\n")
 
-	entries := List(cwd, home)
+	entries, err := List(cwd, home)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(entries) != 2 {
 		t.Fatalf("len(entries) = %d, want 2", len(entries))
 	}
@@ -502,8 +506,447 @@ func TestListReturnsDedupedEntriesWithoutWriting(t *testing.T) {
 	}
 }
 
+// --- .atl/skill-registry.sources (project-defined extra skill sources) ---
+
+func TestExtraSourceDirsAbsentFileReturnsNil(t *testing.T) {
+	cwd := t.TempDir()
+	dirs, err := ExtraSourceDirs(cwd)
+	if err != nil {
+		t.Fatalf("ExtraSourceDirs() error = %v, want nil", err)
+	}
+	if dirs != nil {
+		t.Fatalf("ExtraSourceDirs() = %#v, want nil when %s is absent", dirs, SourcesRelPath)
+	}
+}
+
+func TestRegenerateWithoutSourcesFileMatchesBaselineBehavior(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	writeSkill(t, filepath.Join(cwd, "skills", "react", "SKILL.md"), `---
+name: react
+description: React patterns
+---
+`)
+
+	result, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SkillCount != 1 || result.Reason != "fingerprint-changed" {
+		t.Fatalf("result = %#v, want 1 skill / fingerprint-changed (no %s present)", result, SourcesRelPath)
+	}
+	registry := readFile(t, filepath.Join(cwd, RegistryRelPath))
+	if strings.Contains(registry, "skill-registry.sources") {
+		t.Fatalf("registry should not mention sources file when absent:\n%s", registry)
+	}
+}
+
+func TestExtraSourceDirsParsesRelativeAbsoluteCommentsAndBlanks(t *testing.T) {
+	cwd := t.TempDir()
+	outside := t.TempDir()
+	writeSourcesFile(t, cwd, "  backend/.agents/skills  \n\n# a full-line comment\nnested/skills\n"+outside+"\n")
+
+	got, err := ExtraSourceDirs(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		filepath.Join(cwd, "backend", ".agents", "skills"),
+		filepath.Join(cwd, "nested", "skills"),
+		filepath.Clean(outside),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ExtraSourceDirs() = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("ExtraSourceDirs()[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestExtraSourceDirsIndexesRelativeNestedSkillAsProjectScope(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	writeSourcesFile(t, cwd, "backend/.agents/skills\n")
+	writeSkill(t, filepath.Join(cwd, "backend", ".agents", "skills", "foo", "SKILL.md"), `---
+name: foo
+description: FastAPI monorepo skill
+---
+`)
+
+	result, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SkillCount != 1 {
+		t.Fatalf("SkillCount = %d, want 1", result.SkillCount)
+	}
+	registry := readFile(t, filepath.Join(cwd, RegistryRelPath))
+	for _, want := range []string{
+		"| `foo` | FastAPI monorepo skill | project |",
+		filepath.Join(cwd, "backend", ".agents", "skills", "foo", "SKILL.md"),
+		"- " + filepath.FromSlash("backend/.agents/skills"),
+	} {
+		if !strings.Contains(registry, want) {
+			t.Fatalf("registry missing %q:\n%s", want, registry)
+		}
+	}
+}
+
+func TestExtraSourceDirsIgnoresCommentsBlanksAndNonexistentPaths(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	writeSourcesFile(t, cwd, "# comment line\n\n  \nbackend/.agents/skills\ndoes-not-exist/skills\n")
+	writeSkill(t, filepath.Join(cwd, "backend", ".agents", "skills", "foo", "SKILL.md"), `---
+name: foo
+description: extra source skill
+---
+`)
+
+	result, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SkillCount != 1 {
+		t.Fatalf("SkillCount = %d, want 1 (comments/blanks ignored, nonexistent path skipped)", result.SkillCount)
+	}
+	registry := readFile(t, filepath.Join(cwd, RegistryRelPath))
+	if strings.Contains(registry, "does-not-exist") {
+		t.Fatalf("nonexistent extra source dir must be silently skipped:\n%s", registry)
+	}
+}
+
+func TestExtraSourceDirsAbsolutePathOutsideCwdWorks(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	outside := t.TempDir()
+	writeSourcesFile(t, cwd, outside+"\n")
+	writeSkill(t, filepath.Join(outside, "bar", "SKILL.md"), `---
+name: bar
+description: shared skill outside the repo
+---
+`)
+
+	result, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SkillCount != 1 {
+		t.Fatalf("SkillCount = %d, want 1", result.SkillCount)
+	}
+	registry := readFile(t, filepath.Join(cwd, RegistryRelPath))
+	if !strings.Contains(registry, "| `bar` | shared skill outside the repo | user |") {
+		t.Fatalf("registry missing absolute-outside-cwd skill (expected user scope):\n%s", registry)
+	}
+}
+
+func TestExtraSourceDirsCacheHitsThenInvalidatesOnNewSkill(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	extraDir := filepath.Join(cwd, "backend", ".agents", "skills")
+	writeSourcesFile(t, cwd, "backend/.agents/skills\n")
+	writeSkill(t, filepath.Join(cwd, "skills", "baseline", "SKILL.md"), `---
+name: baseline
+description: baseline project skill
+---
+`)
+
+	first, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.Regenerated || first.SkillCount != 1 {
+		t.Fatalf("first result = %#v", first)
+	}
+
+	second, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Regenerated || second.Reason != "cache-hit" {
+		t.Fatalf("second result = %#v, want cache-hit with no changes", second)
+	}
+
+	writeSkill(t, filepath.Join(extraDir, "foo", "SKILL.md"), `---
+name: foo
+description: added later via extra source
+---
+`)
+
+	third, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !third.Regenerated || third.SkillCount != 2 || third.Reason != "fingerprint-changed" {
+		t.Fatalf("third result = %#v, want regenerated with 2 skills (new file in extra source dir must bust the cache)", third)
+	}
+}
+
+func TestExtraSourceDirsProjectDedupeWinsOverUserDuplicate(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	writeSourcesFile(t, cwd, "backend/.agents/skills\n")
+	writeSkill(t, filepath.Join(home, ".claude", "skills", "dup", "SKILL.md"), `---
+name: dup
+description: user copy
+---
+`)
+	writeSkill(t, filepath.Join(cwd, "backend", ".agents", "skills", "dup", "SKILL.md"), `---
+name: dup
+description: extra source copy
+---
+`)
+
+	result, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SkillCount != 1 {
+		t.Fatalf("SkillCount = %d, want 1", result.SkillCount)
+	}
+	registry := readFile(t, filepath.Join(cwd, RegistryRelPath))
+	extraPath := filepath.Join(cwd, "backend", ".agents", "skills", "dup", "SKILL.md")
+	userPath := filepath.Join(home, ".claude", "skills", "dup", "SKILL.md")
+	if !strings.Contains(registry, extraPath) || strings.Contains(registry, userPath) ||
+		strings.Contains(registry, "user copy") {
+		t.Fatalf("project extra-source skill should win over user duplicate:\n%s", registry)
+	}
+	if !strings.Contains(registry, "extra source copy") {
+		t.Fatalf("registry missing winning description:\n%s", registry)
+	}
+}
+
+func TestListIncludesExtraSourceDirs(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	writeSourcesFile(t, cwd, "backend/.agents/skills\n")
+	writeSkill(t, filepath.Join(cwd, "backend", ".agents", "skills", "foo", "SKILL.md"), `---
+name: foo
+description: extra
+---
+`)
+
+	entries, err := List(cwd, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name != "foo" {
+		t.Fatalf("List() = %#v, want a single foo entry", entries)
+	}
+	if got := ScopeForPath(cwd, entries[0].Path); got != "project" {
+		t.Fatalf("scope = %q, want project", got)
+	}
+	// List is read-only and must still not write anything.
+	if _, err := os.Stat(filepath.Join(cwd, RegistryRelPath)); !os.IsNotExist(err) {
+		t.Fatalf("List wrote registry (stat err = %v), want it absent", err)
+	}
+}
+
+func TestExtraSourceDirsStripsUTF8BOM(t *testing.T) {
+	cwd := t.TempDir()
+	bom := "\xEF\xBB\xBF"
+	writeSourcesFile(t, cwd, bom+"backend/.agents/skills\n")
+
+	got, err := ExtraSourceDirs(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(cwd, "backend", ".agents", "skills")
+	if len(got) != 1 || got[0] != want {
+		t.Fatalf("ExtraSourceDirs() = %#v, want [%q] (leading UTF-8 BOM must be stripped)", got, want)
+	}
+}
+
+func TestExtraSourceDirsPropagatesRealReadErrors(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	// Make the sources "file" a directory instead of a regular file, so
+	// os.ReadFile fails with something other than IsNotExist.
+	if err := os.MkdirAll(filepath.Join(cwd, SourcesRelPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ExtraSourceDirs(cwd); err == nil {
+		t.Fatal("ExtraSourceDirs() error = nil, want a propagated read error")
+	}
+	if _, err := Regenerate(cwd, home, false); err == nil {
+		t.Fatal("Regenerate() error = nil, want the ExtraSourceDirs error threaded through resolveSkillDirs")
+	}
+	if _, err := List(cwd, home); err == nil {
+		t.Fatal("List() error = nil, want the ExtraSourceDirs error threaded through resolveSkillDirs")
+	}
+}
+
+func TestExtraSourceDirsRejectsOversizedFile(t *testing.T) {
+	cwd := t.TempDir()
+	data := make([]byte, maxSourcesFileSize+1)
+	writeSourcesFile(t, cwd, string(data))
+
+	if _, err := ExtraSourceDirs(cwd); err == nil {
+		t.Fatal("ExtraSourceDirs() error = nil, want max-size rejection")
+	}
+}
+
+func TestRegenerateInvalidatesCacheWhenEmptyDirAddedToSources(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	writeSkill(t, filepath.Join(cwd, "skills", "baseline", "SKILL.md"), `---
+name: baseline
+description: baseline project skill
+---
+`)
+
+	first, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.Regenerated || first.SkillCount != 1 {
+		t.Fatalf("first result = %#v", first)
+	}
+	second, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Regenerated || second.Reason != "cache-hit" {
+		t.Fatalf("second result = %#v, want cache-hit", second)
+	}
+
+	// Point the sources file at a directory that exists but currently has no
+	// SKILL.md in it. findAllSkillFiles contributes zero new files for it,
+	// but the resolved dir set itself changed, so the fingerprint still must.
+	emptyDir := filepath.Join(cwd, "backend", ".agents", "skills")
+	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeSourcesFile(t, cwd, "backend/.agents/skills\n")
+
+	third, err := Regenerate(cwd, home, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !third.Regenerated || third.SkillCount != 1 || third.Reason != "fingerprint-changed" {
+		t.Fatalf("third result = %#v, want regenerated (empty extra-source dir must still bust the cache)", third)
+	}
+	registry := readFile(t, filepath.Join(cwd, RegistryRelPath))
+	if !strings.Contains(registry, "- "+filepath.FromSlash("backend/.agents/skills")) {
+		t.Fatalf("registry should list the newly added (empty) source dir:\n%s", registry)
+	}
+}
+
+// --- .atl/.gitignore managed entries ---
+
+func TestEnsureATLIgnoredWritesGlobExceptionPairForFreshSetup(t *testing.T) {
+	cwd := t.TempDir()
+	if err := EnsureATLIgnored(cwd); err != nil {
+		t.Fatalf("EnsureATLIgnored() error = %v", err)
+	}
+	gitignore := readFile(t, filepath.Join(cwd, ".gitignore"))
+	for _, want := range []string{atlIgnoreGlob, atlIgnoreSourcesException} {
+		if !strings.Contains(gitignore, want) {
+			t.Fatalf("gitignore missing %q:\n%s", want, gitignore)
+		}
+	}
+	if strings.Contains(gitignore, "\n"+legacyAtlIgnoreEntry+"\n") {
+		t.Fatalf("fresh gitignore should not contain the old directory-level entry:\n%s", gitignore)
+	}
+
+	// Idempotent: a second call must not duplicate the pair.
+	if err := EnsureATLIgnored(cwd); err != nil {
+		t.Fatal(err)
+	}
+	second := readFile(t, filepath.Join(cwd, ".gitignore"))
+	if strings.Count(second, atlIgnoreGlob) != 1 || strings.Count(second, atlIgnoreSourcesException) != 1 {
+		t.Fatalf("EnsureATLIgnored should be idempotent, got duplicated entries:\n%s", second)
+	}
+}
+
+func TestEnsureATLIgnoredMigratesLegacyDirectoryEntryToPair(t *testing.T) {
+	cwd := t.TempDir()
+	legacy := "# Local AI runtime state\n.atl/\n"
+	if err := os.WriteFile(filepath.Join(cwd, ".gitignore"), []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := EnsureATLIgnored(cwd); err != nil {
+		t.Fatalf("EnsureATLIgnored() error = %v", err)
+	}
+	migrated := readFile(t, filepath.Join(cwd, ".gitignore"))
+	if strings.Contains(migrated, "\n"+legacyAtlIgnoreEntry+"\n") {
+		t.Fatalf("legacy %q entry should have been migrated away:\n%s", legacyAtlIgnoreEntry, migrated)
+	}
+	for _, want := range []string{atlIgnoreGlob, atlIgnoreSourcesException} {
+		if !strings.Contains(migrated, want) {
+			t.Fatalf("migrated gitignore missing %q:\n%s", want, migrated)
+		}
+	}
+
+	// Idempotent: re-running after migration must not add a second pair.
+	if err := EnsureATLIgnored(cwd); err != nil {
+		t.Fatal(err)
+	}
+	second := readFile(t, filepath.Join(cwd, ".gitignore"))
+	if strings.Count(second, atlIgnoreGlob) != 1 || strings.Count(second, atlIgnoreSourcesException) != 1 {
+		t.Fatalf("re-running after migration duplicated entries:\n%s", second)
+	}
+}
+
+func TestEnsureATLIgnoredKeepsSourcesFileIncludableViaGit(t *testing.T) {
+	if testing.Short() {
+		t.Skip("uses real git commands")
+	}
+	repo := t.TempDir()
+	runGitCmd(t, repo, "init")
+
+	if err := EnsureATLIgnored(repo); err != nil {
+		t.Fatalf("EnsureATLIgnored() error = %v", err)
+	}
+	writeSourcesFile(t, repo, "backend/.agents/skills\n")
+	if err := os.WriteFile(filepath.Join(repo, RegistryRelPath), []byte("registry"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, CacheRelPath), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if !gitIgnoresPath(t, repo, RegistryRelPath) {
+		t.Fatalf("%s should remain ignored", RegistryRelPath)
+	}
+	if !gitIgnoresPath(t, repo, CacheRelPath) {
+		t.Fatalf("%s should remain ignored", CacheRelPath)
+	}
+	if gitIgnoresPath(t, repo, SourcesRelPath) {
+		t.Fatalf("%s should be includable (not ignored) so it can be committed", SourcesRelPath)
+	}
+}
+
+func runGitCmd(t *testing.T, repo string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func gitIgnoresPath(t *testing.T, repo, relPath string) bool {
+	t.Helper()
+	cmd := exec.Command("git", "-C", repo, "check-ignore", "-q", relPath)
+	return cmd.Run() == nil
+}
+
 func writeSkill(t *testing.T, path, content string) {
 	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeSourcesFile(t *testing.T, cwd, content string) {
+	t.Helper()
+	path := filepath.Join(cwd, SourcesRelPath)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		t.Fatal(err)
 	}

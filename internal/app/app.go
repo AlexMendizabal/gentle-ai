@@ -381,7 +381,10 @@ func runSkillRegistryList(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	entries := skillregistry.List(cwd, home)
+	entries, err := skillregistry.List(cwd, home)
+	if err != nil {
+		return err
+	}
 
 	if asJSON {
 		type row struct {
